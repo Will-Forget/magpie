@@ -1,0 +1,76 @@
+name: 自动定时同步 magpie
+
+on:
+  workflow_dispatch: # 允许手动触发
+  schedule: 
+    - cron: '0 */2 * * *' # 每 2 小时自动运行一次
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.MY_GIT_TOKEN }}
+          fetch-depth: 0
+
+      - name: Hard Sync Code (main branch only)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          cp .github/workflows/auto-sync.yml /tmp/auto-sync.yml
+          
+          git remote add upstream https://github.com/yetone/magpie.git
+          
+          # 只拉取 upstream 的 main 分支，不拉取海量 Tag
+          git fetch upstream main --force
+          
+          git reset --hard upstream/main
+          
+          mkdir -p .github/workflows
+          cp /tmp/auto-sync.yml .github/workflows/auto-sync.yml
+          git add .github/workflows/auto-sync.yml
+          git commit -m "chore: keep auto-sync workflow [skip ci]" || true
+          
+          # 只推送 main 分支，放弃推送历史 Tags
+          git push origin main --force
+
+      - name: Sync Latest Releases (Limited)
+        env:
+          GH_TOKEN: ${{ secrets.MY_GIT_TOKEN }}
+          UPSTREAM_REPO: yetone/magpie
+          TARGET_REPO: ${{ github.repository }}
+          MAX_RELEASES: 10  # 最多同步最近 10 个 Release
+        run: |
+          echo "开始拉取上游最新 Release 列表..."
+          # 注意：如果上游没有打 Tag，Release 可能会创建失败，所以这里捕获一下错误
+          ALL_TAGS=$(gh api repos/$UPSTREAM_REPO/releases --paginate | jq -r '.[].tag_name' | head -n "$MAX_RELEASES" | tac)
+          
+          for TAG in $ALL_TAGS; do
+            if gh release view "$TAG" --repo $TARGET_REPO >/dev/null 2>&1; then
+              echo "✅ 本地已存在 $TAG，跳过。"
+              continue
+            fi
+            
+            echo "⏳ 正在同步 $TAG ..."
+            TITLE=$(gh api repos/$UPSTREAM_REPO/releases/tags/$TAG --jq '.name' || echo "$TAG")
+            BODY=$(gh api repos/$UPSTREAM_REPO/releases/tags/$TAG --jq '.body' || echo "同步自上游")
+            
+            mkdir -p "./assets/$TAG"
+            gh release download "$TAG" --repo $UPSTREAM_REPO --dir "./assets/$TAG" 2>/dev/null || true
+            
+            if [ -z "$(ls -A ./assets/$TAG 2>/dev/null)" ]; then
+              # 使用 --target main 指定目标分支，并在 tag 不存在时自动创建
+              gh release create "$TAG" --repo $TARGET_REPO --title "$TITLE" --notes "$BODY" --target main
+            else
+              gh release create "$TAG" --repo $TARGET_REPO --title "$TITLE" --notes "$BODY" ./assets/$TAG/* --target main
+            fi
+          done
+          echo "🎉 本次 Release 同步完毕！"
